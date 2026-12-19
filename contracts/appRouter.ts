@@ -49,7 +49,7 @@ const saleItem = z.object({ productName: z.string(), unitPrice: z.number(), quan
 const transaction = z.object({
   id: z.number(), invoiceNumber: z.string(), customerName: z.string().nullable(),
   orderType, paymentMethod, status: z.enum(["Selesai", "Dibatalkan"]),
-  subtotal: z.number(), discount: z.number(), total: z.number(), cashReceived: z.number().nullable(), paymentProofUrl: z.string().nullable(), createdAt: z.date(),
+  subtotal: z.number(), discount: z.number(), total: z.number(), cashReceived: z.number().nullable(), paymentProofUrl: z.string().nullable(), paymentStatus: z.enum(["confirmed", "pending_confirmation", "rejected"]), createdAt: z.date(),
 });
 const transactionItem = saleItem.extend({ id: z.number(), transactionId: z.number(), productId: z.number() });
 const employee = z.object({
@@ -151,6 +151,16 @@ export const appRouter = t.router({
     createProduct: procedure.input(productInput).output(product).mutation(typeOnly),
     updateProduct: procedure.input(productInput.extend({ id: z.number() })).output(product).mutation(typeOnly),
     archiveProduct: procedure.input(z.object({ id: z.number() })).output(z.object({ ok: z.boolean() })).mutation(typeOnly),
+    syncOfflineTransaction: procedure.input(z.object({
+      invoiceNumber: z.string(), customerName: z.string().nullable().optional(), orderType, paymentMethod,
+      paymentStatus: z.enum(["confirmed", "pending_confirmation", "rejected"]),
+      subtotal: z.number(), discount: z.number(), total: z.number(), cashReceived: z.number().nullable().optional(),
+      createdAt: z.string(), paymentProofDataUrl: z.string().optional(),
+      items: z.array(z.object({ productId: z.number(), productName: z.string(), unitPrice: z.number(), quantity: z.number(), subtotal: z.number() })),
+    })).output(transaction.extend({ items: z.array(transactionItem) })).mutation(typeOnly),
+    updatePaymentStatus: procedure.input(z.object({
+      id: z.number(), paymentStatus: z.enum(["confirmed", "pending_confirmation", "rejected"]),
+    })).output(transaction).mutation(typeOnly),
     createTransaction: procedure.input(z.object({
       customerName: z.string().optional(), orderType, paymentMethod,
       discount: z.number().default(0), cashReceived: z.number().optional(), paymentProofDataUrl: z.string().optional(),

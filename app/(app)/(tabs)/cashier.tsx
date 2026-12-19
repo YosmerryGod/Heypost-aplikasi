@@ -7,6 +7,8 @@ import { getTheme, type ThemeColors } from "@/constants/theme";
 import { trpc } from "@/providers/trpc";
 import * as SecureStore from "expo-secure-store";
 import * as ImagePicker from "expo-image-picker"; // [ADDED]
+import * as Network from "expo-network"; // [ADDED]
+import { cacheOfflineBootstrap, getOfflineBootstrap, getOfflineScope, getPendingOfflineSales, saveOfflineSale, saveOfflineScope, updateOfflineSaleSync, type OfflineBootstrap, type OfflineScope } from "@/lib/offline-pos"; // [ADDED]
 import { EscPosPrinter } from "rn-escpos-printer";
 import Svg from "react-native-svg";
 import ReceiptPrintCanvas from "@/components/receipt-print-canvas";
@@ -14,7 +16,7 @@ import ReceiptPrintCanvas from "@/components/receipt-print-canvas";
 type Product = { id: number; categoryId: number; name: string; sku: string; price: number; stock: number; imageUrl: string | null; active: boolean };
 type Cart = Record<number, number>;
 type OrderType = "Makan di tempat" | "Bawa pulang" | "Pesan antar";
-type PaymentMethod = "Tunai" | "QRIS" | "Transfer";
+type PaymentMethod = "Tunai" | "QRIS" | "Kartu" | "Transfer";
 type PrintSale = { invoiceNumber: string; createdAt: Date | string; customerName: string | null; orderType: string; paymentMethod: string; subtotal: number; discount: number; total: number; cashReceived: number | null; items: { productName: string; unitPrice: number; quantity: number; subtotal: number }[] };
 const PRINTER_STORAGE_KEY = "heypost.printer.preferences";
 
@@ -40,9 +42,15 @@ export default function CashierScreen() {
   const [cash, setCash] = useState("");
   const [paymentProofDataUrl, setPaymentProofDataUrl] = useState<string | undefined>(); // [ADDED]
   const [paymentProofUri, setPaymentProofUri] = useState<string | null>(null); // [ADDED]
+  const [offlinePaymentSettings, setOfflinePaymentSettings] = useState<typeof paymentSettingsQuery.data>(undefined); // [ADDED]
   const [discount, setDiscount] = useState("");
   // [ADDED] Alasan diskon bersifat opsional.
   const [discountReason, setDiscountReason] = useState("");
+  // [ADDED] Cache katalog dan scope outlet untuk sesi kasir offline.
+  const [offlineBootstrap, setOfflineBootstrap] = useState<OfflineBootstrap | null>(null);
+  const [offlineScope, setOfflineScope] = useState<OfflineScope | null>(null);
+  const syncMutation = trpc.pos.syncOfflineTransaction.useMutation();
+  const syncBusy = useRef(false);
 
   useEffect(() => {
     const cartSubscription = DeviceEventEmitter.addListener("heypost:open-cart", () => setOpen(true));
@@ -67,8 +75,95 @@ export default function CashierScreen() {
       setPendingPrintSale(sale);
 
     },
-    onError: (error) => showToast("Transaksi gagal", error.message, "error"),
   });
+
+  // [ADDED] Simpan QRIS dan rekening agar instruksi pembayaran tetap tersedia saat offline.
+  useEffect(() => {
+    if (paymentSettingsQuery.data) {
+      void SecureStore.setItemAsync("heypost.offline.payment-settings", JSON.stringify(paymentSettingsQuery.data));
+      setOfflinePaymentSettings(paymentSettingsQuery.data);
+      return;
+    }
+    void SecureStore.getItemAsync("heypost.offline.payment-settings").then((value) => {
+      if (!value) return;
+      try {
+        setOfflinePaymentSettings(JSON.parse(value) as typeof paymentSettingsQuery.data);
+      } catch {
+        setOfflinePaymentSettings(undefined);
+      }
+    });
+  }, [paymentSettingsQuery.data]);
+
+  const paymentSettings = paymentSettingsQuery.data ?? offlinePaymentSettings;
+
+  // [ADDED] Simpan scope dan katalog terakhir ketika server masih dapat diakses.
+  useEffect(() => {
+    const storeId = session.data?.store?.id;
+    const outletId = session.data?.activeOutletId;
+    if (!storeId || !outletId) return;
+    const scope = { storeId, outletId };
+    setOfflineScope(scope);
+    void saveOfflineScope(scope);
+  }, [session.data]);
+
+  useEffect(() => {
+    if (!offlineScope) {
+      void getOfflineScope().then(setOfflineScope);
+      return;
+    }
+    if (query.data) {
+      setOfflineBootstrap(query.data as OfflineBootstrap);
+      void cacheOfflineBootstrap(offlineScope.storeId, offlineScope.outletId, query.data as OfflineBootstrap);
+      return;
+    }
+    void getOfflineBootstrap(offlineScope.storeId, offlineScope.outletId).then(setOfflineBootstrap);
+  }, [offlineScope, query.data]);
+
+  // [ADDED] Kirim antrean satu per satu; invoice lokal dipakai backend sebagai kunci idempoten.
+  const syncPendingOfflineSales = async () => {
+    if (syncBusy.current || !offlineScope) return;
+    const network = await Network.getNetworkStateAsync();
+    if (network.isConnected === false || network.isInternetReachable === false) return;
+    syncBusy.current = true;
+    try {
+      const pending = await getPendingOfflineSales(offlineScope.storeId, offlineScope.outletId);
+      for (const sale of pending) {
+        await updateOfflineSaleSync(sale.localId, "syncing");
+        try {
+          const synced = await syncMutation.mutateAsync({
+            invoiceNumber: sale.invoiceNumber,
+            customerName: sale.customerName,
+            orderType: sale.orderType as OrderType,
+            paymentMethod: sale.paymentMethod,
+            paymentStatus: sale.paymentStatus,
+            subtotal: sale.subtotal,
+            discount: sale.discount,
+            total: sale.total,
+            cashReceived: sale.cashReceived,
+            createdAt: sale.createdAt.toISOString(),
+            paymentProofDataUrl: sale.paymentProofDataUrl,
+            items: sale.items,
+          });
+          await updateOfflineSaleSync(sale.localId, "synced", null, synced.id);
+        } catch (error) {
+          await updateOfflineSaleSync(sale.localId, "failed", error instanceof Error ? error.message : "Sinkronisasi gagal.");
+          break;
+        }
+      }
+      await utils.pos.transactions.invalidate();
+      await utils.pos.bootstrap.invalidate();
+    } finally {
+      syncBusy.current = false;
+    }
+  };
+
+  useEffect(() => {
+    void syncPendingOfflineSales();
+    const subscription = Network.addNetworkStateListener((state) => {
+      if (state.isConnected && state.isInternetReachable !== false) void syncPendingOfflineSales();
+    });
+    return () => subscription.remove();
+  }, [offlineScope]);
 
   useEffect(() => {
     if (!pendingPrintSale || receiptSettingsQuery.isLoading || session.isLoading) return;
@@ -106,8 +201,9 @@ export default function CashierScreen() {
     return () => { cancelled = true; };
   }, [pendingPrintSale, receiptSettingsQuery.isLoading, receiptSettingsQuery.isError, session.isLoading]);
 
-  const products = (query.data?.products ?? []) as Product[];
-  const categories = query.data?.categories ?? [];
+  const catalog = offlineBootstrap ?? query.data;
+  const products = (catalog?.products ?? []) as Product[];
+  const categories = catalog?.categories ?? [];
   // [MODIFIED] Pencarian header memfilter item Kasir berdasarkan nama, SKU, dan kategori secara langsung.
   const visible = useMemo(() => {
     const keyword = search.trim().toLocaleLowerCase("id-ID");
@@ -158,7 +254,7 @@ export default function CashierScreen() {
     return next;
   });
 
-  const pay = () => {
+  const pay = async () => {
     if (!lines.length || lines.some((p) => p.quantity > p.stock)) {
       showToast("Periksa keranjang", "Jumlah item tidak boleh melebihi stok tersedia.", "error");
       return;
@@ -167,7 +263,8 @@ export default function CashierScreen() {
       showToast("Uang belum cukup", "Masukkan nominal uang diterima yang benar.", "error");
       return;
     }
-    mutation.mutate({
+
+    const saleInput = {
       customerName: customer.trim() || undefined,
       orderType,
       paymentMethod: method,
@@ -175,7 +272,65 @@ export default function CashierScreen() {
       cashReceived: method === "Tunai" ? Number(cash) : undefined,
       paymentProofDataUrl,
       items: lines.map((p) => ({ productId: p.id, quantity: p.quantity })),
-    });
+    };
+
+    const saveLocally = async () => {
+      if (!offlineScope) throw new Error("Data outlet belum tersimpan di perangkat. Hubungkan internet sekali untuk memuat data outlet.");
+      const sale = await saveOfflineSale({
+        storeId: offlineScope.storeId,
+        outletId: offlineScope.outletId,
+        customerName: saleInput.customerName,
+        orderType: saleInput.orderType,
+        paymentMethod: saleInput.paymentMethod,
+        discount: saleInput.discount,
+        cashReceived: saleInput.cashReceived,
+        paymentProofDataUrl: saleInput.paymentProofDataUrl,
+        items: lines.map((product) => ({
+          productId: product.id,
+          productName: product.name,
+          unitPrice: product.price,
+          quantity: product.quantity,
+        })),
+      });
+      setOfflineBootstrap((current) => current ? {
+        ...current,
+        products: current.products.map((product) => {
+          const sold = lines.find((line) => line.id === product.id)?.quantity ?? 0;
+          return sold ? { ...product, stock: Math.max(0, product.stock - sold) } : product;
+        }),
+      } : current);
+      setCart({});
+      setOpen(false);
+      setPaymentStep(false);
+      setCash("");
+      setPaymentProofDataUrl(undefined);
+      setPaymentProofUri(null);
+      setDiscount("");
+      setDiscountReason("");
+      setPendingPrintSale(sale);
+      DeviceEventEmitter.emit("heypost:offline-history-updated"); // [ADDED]
+      showToast("Transaksi tersimpan offline", sale.invoiceNumber + " · " + formatRupiah(sale.total) + ". Akan disinkronkan saat internet tersedia.", "success");
+    };
+
+    try {
+      const network = await Network.getNetworkStateAsync();
+      if (network.isConnected === false || network.isInternetReachable === false) {
+        await saveLocally();
+        return;
+      }
+      await mutation.mutateAsync(saleInput);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Transaksi gagal.";
+      if (/network request failed|failed to fetch|fetch failed|network error|timeout|connection|offline/i.test(message)) {
+        try {
+          await saveLocally();
+        } catch (localError) {
+          showToast("Transaksi belum tersimpan", localError instanceof Error ? localError.message : message, "error");
+        }
+        return;
+      }
+      showToast("Transaksi gagal", message, "error");
+    }
   };
 
   // [ADDED] Foto bukti bersifat opsional untuk QRIS dan transfer.
@@ -199,8 +354,8 @@ export default function CashierScreen() {
     ]);
   };
 
-  if (query.isLoading) return <AppScreen><LoadingState variant="list" /></AppScreen>;
-  if (query.error) return <AppScreen><ErrorState message={query.error.message} retry={() => void query.refetch()} /></AppScreen>;
+  if (query.isLoading && !offlineBootstrap) return <AppScreen><LoadingState variant="list" /></AppScreen>;
+  if (query.error && !offlineBootstrap) return <AppScreen><ErrorState message={query.error.message} retry={() => void query.refetch()} /></AppScreen>;
 
   return (
     <AppScreen safeAreaTop={false} style={{ paddingTop: 0 }}>
@@ -268,8 +423,9 @@ export default function CashierScreen() {
                     {([
                       { value: "Tunai" as PaymentMethod, label: "Tunai", icon: "cash-outline" as const },
                       { value: "QRIS" as PaymentMethod, label: "QRIS", icon: "qr-code-outline" as const },
+                      { value: "Kartu" as PaymentMethod, label: "Kartu", icon: "card-outline" as const },
                       { value: "Transfer" as PaymentMethod, label: "Transfer", icon: "swap-horizontal-outline" as const },
-                    ]).filter((option) => option.value === "Tunai" || (option.value === "QRIS" && paymentSettingsQuery.data?.qrisEnabled) || (option.value === "Transfer" && paymentSettingsQuery.data?.transferEnabled)).map((option) => (
+                    ]).map((option) => (
                       <Pressable key={option.value} accessibilityRole="button" onPress={() => { setMethod(option.value); setCash(""); setPaymentProofDataUrl(undefined); setPaymentProofUri(null); }} style={[s.paymentMethodCard, method === option.value && s.paymentMethodSelected]}>
                         <Ionicons name={option.icon} size={27} color={method === option.value ? "#F5B900" : colors.muted} />
                         <Text style={[s.paymentMethodTitle, method === option.value && s.paymentMethodTitleSelected]}>{option.label}</Text>
@@ -299,9 +455,9 @@ export default function CashierScreen() {
                   ) : (
                     <View style={[s.paymentInfoCard, method === "QRIS" ? s.qrisInfoCard : s.transferInfoCard]}>
                       {method === "QRIS" ? <>
-                        {paymentSettingsQuery.data?.qrisImageUrl ? <Image source={{ uri: paymentSettingsQuery.data.qrisImageUrl }} style={s.paymentQrImage} /> : <View style={s.paymentQrEmpty}><Ionicons name="qr-code-outline" size={38} color={colors.muted} /><Text style={s.paymentInfoText}>QRIS belum tersedia</Text></View>}
-                        {paymentSettingsQuery.data?.qrisMerchantName ? <Text style={s.paymentMerchantName}>{paymentSettingsQuery.data.qrisMerchantName}</Text> : null}
-                      </> : (paymentSettingsQuery.data?.bankAccounts ?? []).map((account) => <View key={account.id} style={s.transferAccountRow}>
+                        {paymentSettings?.qrisImageUrl ? <Image source={{ uri: paymentSettings.qrisImageUrl }} style={s.paymentQrImage} /> : <View style={s.paymentQrEmpty}><Ionicons name="qr-code-outline" size={38} color={colors.muted} /><Text style={s.paymentInfoText}>QRIS belum tersedia</Text></View>}
+                        {paymentSettings?.qrisMerchantName ? <Text style={s.paymentMerchantName}>{paymentSettings.qrisMerchantName}</Text> : null}
+                      </> : (paymentSettings?.bankAccounts ?? []).map((account) => <View key={account.id} style={s.transferAccountRow}>
                         <View style={s.transferBankIcon}><Ionicons name="business-outline" size={18} color="#F5B900" /></View>
                         <View style={s.transferAccountCopy}>
                           <Text style={s.transferBankName}>{account.bankName}</Text>

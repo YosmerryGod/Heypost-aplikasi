@@ -4,6 +4,8 @@ import { router } from "expo-router"; // [ADDED] Arahkan pengguna ke pengaturan 
 import {Alert, DeviceEventEmitter, Modal, Pressable, ScrollView, StyleSheet, Text, View, useColorScheme } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import * as SecureStore from "expo-secure-store";
+import * as Network from "expo-network"; // [ADDED]
+import { getOfflineScope, getOfflineSales, getPendingOfflineSales, updateOfflinePaymentStatus, updateOfflineSaleSync, type OfflineSale, type OfflineScope } from "@/lib/offline-pos"; // [ADDED]
 import { EscPosPrinter } from "rn-escpos-printer";
 import Svg from "react-native-svg";
 import ReceiptPrintCanvas from "@/components/receipt-print-canvas";
@@ -11,7 +13,7 @@ import { ActionButton, AppScreen, EmptyState, ErrorState, Field, LoadingState, P
 import { getTheme, type ThemeColors } from "@/constants/theme";
 import { trpc } from "@/providers/trpc";
 
-type Transaction = { id: number; invoiceNumber: string; customerName: string | null; createdAt: Date; orderType: string; paymentMethod: string; status: "Selesai" | "Dibatalkan"; subtotal: number; discount: number; total: number; cashReceived: number | null; items: { productId: number; productName: string; quantity: number; unitPrice: number; subtotal: number }[] };
+type Transaction = { id: number; localId?: string; syncStatus?: string; syncError?: string | null; paymentStatus?: "confirmed" | "pending_confirmation" | "rejected"; invoiceNumber: string; customerName: string | null; createdAt: Date; orderType: string; paymentMethod: string; status: "Selesai" | "Dibatalkan"; subtotal: number; discount: number; total: number; cashReceived: number | null; items: { productId: number; productName: string; quantity: number; unitPrice: number; subtotal: number }[] };
 type Expense = { id: number; category: string; description: string | null; amount: number; paymentMethod: string; expenseDate: string; status: "Aktif" | "Dibatalkan"; createdAt: Date };
 type PaymentMethod = "Tunai" | "QRIS" | "Kartu" | "Transfer";
 const categories = ["Bahan baku", "Operasional", "Transportasi", "Gaji", "Listrik & air", "Perawatan", "Lainnya"];
@@ -43,11 +45,87 @@ export default function TransactionsScreen() {
   const [historyTab, setHistoryTab] = useState<"transactions" | "products">("transactions");
   const [paymentFilter, setPaymentFilter] = useState<"Semua" | "Tunai" | "QRIS" | "Transfer" | "Pengeluaran">("Semua"); // [ADDED]
   const [filterOpen, setFilterOpen] = useState(false); // [ADDED]
+  // [ADDED] Riwayat lokal tetap digabung dengan riwayat server pada hari yang sama.
+  const [offlineRows, setOfflineRows] = useState<OfflineSale[]>([]);
+  const [offlineScope, setOfflineScope] = useState<OfflineScope | null>(null);
+  const syncMutation = trpc.pos.syncOfflineTransaction.useMutation();
+  const paymentStatusMutation = trpc.pos.updatePaymentStatus.useMutation({ onSuccess: async () => { await utils.pos.transactions.invalidate(); } });
+  const syncBusy = useRef(false);
 
   useEffect(() => {
     const subscription = DeviceEventEmitter.addListener("heypost:search-query", (value: string) => setSearch(value));
     return () => subscription.remove();
   }, []);
+
+  // [ADDED] Muat transaksi lokal walaupun permintaan ke server gagal.
+  useEffect(() => {
+    let active = true;
+    const loadLocalHistory = async () => {
+      const scope = await getOfflineScope();
+      if (!active || !scope) return;
+      setOfflineScope(scope);
+      const local = await getOfflineSales(scope.storeId, scope.outletId);
+      if (active) setOfflineRows(local);
+    };
+    void loadLocalHistory();
+    const subscription = DeviceEventEmitter.addListener("heypost:offline-history-updated", () => void loadLocalHistory());
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, []);
+
+  // [ADDED] Riwayat juga dapat menjalankan sinkronisasi jika layar kasir sudah ditutup.
+  useEffect(() => {
+    if (!offlineScope) return;
+    let active = true;
+    const syncLocalQueue = async () => {
+      if (syncBusy.current) return;
+      const network = await Network.getNetworkStateAsync();
+      if (network.isConnected === false || network.isInternetReachable === false) return;
+      syncBusy.current = true;
+      try {
+        const pending = await getPendingOfflineSales(offlineScope.storeId, offlineScope.outletId);
+        for (const sale of pending) {
+          await updateOfflineSaleSync(sale.localId, "syncing");
+          try {
+            const synced = await syncMutation.mutateAsync({
+              invoiceNumber: sale.invoiceNumber,
+              customerName: sale.customerName,
+              orderType: sale.orderType as "Makan di tempat" | "Bawa pulang" | "Pesan antar",
+              paymentMethod: sale.paymentMethod,
+              paymentStatus: sale.paymentStatus,
+              subtotal: sale.subtotal,
+              discount: sale.discount,
+              total: sale.total,
+              cashReceived: sale.cashReceived,
+              createdAt: sale.createdAt.toISOString(),
+              paymentProofDataUrl: sale.paymentProofDataUrl,
+              items: sale.items,
+            });
+            await updateOfflineSaleSync(sale.localId, "synced", null, synced.id);
+          } catch (error) {
+            await updateOfflineSaleSync(sale.localId, "failed", error instanceof Error ? error.message : "Sinkronisasi gagal.");
+            break;
+          }
+        }
+        if (active) {
+          setOfflineRows(await getOfflineSales(offlineScope.storeId, offlineScope.outletId));
+          await utils.pos.transactions.invalidate();
+        }
+      } finally {
+        syncBusy.current = false;
+      }
+    };
+    void syncLocalQueue();
+    const subscription = Network.addNetworkStateListener((state) => {
+      if (state.isConnected && state.isInternetReachable !== false) void syncLocalQueue();
+    });
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, [offlineScope]);
 
   const cancelTransaction = trpc.pos.cancelTransaction.useMutation({
     onSuccess: async () => { await Promise.all([utils.pos.transactions.invalidate(), utils.pos.summary.invalidate(), utils.pos.bootstrap.invalidate()]); setSelected(null); showToast("Berhasil", "Transaksi dibatalkan dan stok dikembalikan.", "success"); },
@@ -120,7 +198,12 @@ export default function TransactionsScreen() {
     onError: (error) => showToast("Gagal", error.message, "error"),
   });
 
-  const rows = (query.data ?? []) as Transaction[];
+  const serverRows = (query.data ?? []) as Transaction[];
+  const serverInvoices = new Set(serverRows.map((row) => row.invoiceNumber));
+  const rows = [
+    ...serverRows,
+    ...(offlineRows as Transaction[]).filter((row) => !serverInvoices.has(row.invoiceNumber)),
+  ];
   const daily = rows.filter((row) => new Date(row.createdAt).toDateString() === new Date().toDateString());
   const expenses = (expensesQuery.data ?? []) as Expense[];
   const completedSales = daily.filter((row) => row.status === "Selesai");
@@ -155,8 +238,8 @@ export default function TransactionsScreen() {
     ...(canViewExpenses && !searchTerm && (paymentFilter === "Semua" || paymentFilter === "Pengeluaran") ? expenses.map((row) => ({ kind: "expense" as const, row, time: new Date(row.createdAt).getTime() })) : []),
   ].sort((a, b) => b.time - a.time), [filteredDaily, expenses, canViewExpenses, searchTerm, paymentFilter]);
 
-  if (query.isLoading) return <AppScreen><LoadingState variant="list" /></AppScreen>;
-  if (query.error) return <AppScreen><ErrorState message={query.error.message} retry={() => void query.refetch()} /></AppScreen>;
+  if (query.isLoading && offlineRows.length === 0) return <AppScreen><LoadingState variant="list" /></AppScreen>;
+  if (query.error && offlineRows.length === 0) return <AppScreen><ErrorState message={query.error.message} retry={() => void query.refetch()} /></AppScreen>;
 
   return (
     <AppScreen scroll={false} style={s.screenContent}>
@@ -229,7 +312,7 @@ export default function TransactionsScreen() {
         <View style={s.ledger}>
           {ledger.map((entry) => entry.kind === "sale" ? (
             <Pressable key={`sale-${entry.row.id}`} onPress={() => setSelected(entry.row)} style={[s.ledgerRow, s.saleRow, entry.row.status === "Dibatalkan" && s.cancelledRow]}>
-              <View style={s.kindWrap}><Tag tone={entry.row.status === "Dibatalkan" ? "neutral" : "green"}>{entry.row.status === "Dibatalkan" ? "Dibatalkan" : "Penjualan"}</Tag></View>
+              <View style={s.kindWrap}><Tag tone={entry.row.status === "Dibatalkan" ? "neutral" : entry.row.syncStatus && entry.row.syncStatus !== "synced" ? "amber" : "green"}>{entry.row.status === "Dibatalkan" ? "Dibatalkan" : entry.row.syncStatus && entry.row.syncStatus !== "synced" ? "Belum sinkron" : "Penjualan"}</Tag></View>
               <View style={s.ledgerMain}><Text numberOfLines={1} style={s.ledgerTitle}>{entry.row.invoiceNumber}</Text><Text numberOfLines={1} style={s.ledgerSub}>{entry.row.customerName || entry.row.orderType} · {formatDate(entry.row.createdAt)}</Text></View>
               <View style={s.ledgerAmount}><Text style={s.saleAmount}>{entry.row.status === "Dibatalkan" ? "Dibatalkan" : `+${formatRupiah(entry.row.total)}`}</Text><Text style={s.ledgerSub}>{entry.row.items.reduce((sum, item) => sum + item.quantity, 0)} item</Text></View>
               <Ionicons name="chevron-forward" size={17} color={colors.muted} />
@@ -265,7 +348,33 @@ export default function TransactionsScreen() {
       <Modal visible={!!selected} transparent animationType="slide" onRequestClose={() => setSelected(null)}>
         <View style={s.overlay}><View style={s.sheet}>
           <View style={s.sheetHead}><View><Text style={s.sheetTitle}>Detail transaksi</Text><Text style={s.ledgerSub}>{selected?.invoiceNumber} · {selected ? formatDate(selected.createdAt) : ""}</Text></View><Pressable onPress={() => setSelected(null)}><Ionicons name="close" size={25} color={colors.muted} /></Pressable></View>
-          <View style={s.detailMeta}><Text style={s.detailText}>{selected?.customerName || "Pelanggan toko"}</Text><Text style={s.detailText}>{selected?.orderType} · {selected?.paymentMethod}</Text></View>
+          <View style={s.detailMeta}><Text style={s.detailText}>{selected?.customerName || "Pelanggan toko"}</Text><Text style={s.detailText}>{selected?.orderType} · {selected?.paymentMethod}</Text><Text style={s.detailText}>Pembayaran: {selected?.paymentStatus === "confirmed" ? "Dikonfirmasi masuk" : selected?.paymentStatus === "rejected" ? "Belum masuk" : "Menunggu konfirmasi"}</Text><Text style={s.detailText}>Sinkronisasi: {selected?.syncStatus === "synced" || !selected?.localId ? "Tersinkron" : selected?.syncStatus === "failed" ? "Gagal, akan dicoba ulang" : "Menunggu internet"}</Text></View>
+          {selected && selected.paymentMethod !== "Tunai" ? <>
+            <ActionButton title="Konfirmasi pembayaran masuk" secondary disabled={selected.paymentStatus === "confirmed"} loading={paymentStatusMutation.isPending} onPress={async () => {
+              if (!selected) return;
+              if (selected.localId) {
+                await updateOfflinePaymentStatus(selected.localId, "confirmed");
+                const scope = await getOfflineScope();
+                if (scope) setOfflineRows(await getOfflineSales(scope.storeId, scope.outletId));
+                setSelected({ ...selected, paymentStatus: "confirmed" });
+              } else {
+                paymentStatusMutation.mutate({ id: selected.id, paymentStatus: "confirmed" });
+                setSelected({ ...selected, paymentStatus: "confirmed" });
+              }
+            }} />
+            <ActionButton title="Tandai belum masuk" secondary disabled={selected.paymentStatus === "rejected"} loading={paymentStatusMutation.isPending} onPress={async () => {
+              if (!selected) return;
+              if (selected.localId) {
+                await updateOfflinePaymentStatus(selected.localId, "rejected");
+                const scope = await getOfflineScope();
+                if (scope) setOfflineRows(await getOfflineSales(scope.storeId, scope.outletId));
+                setSelected({ ...selected, paymentStatus: "rejected" });
+              } else {
+                paymentStatusMutation.mutate({ id: selected.id, paymentStatus: "rejected" });
+                setSelected({ ...selected, paymentStatus: "rejected" });
+              }
+            }} />
+          </> : null}
           {selected?.items.map((item, index) => <View key={index} style={s.detailLine}><View style={{ flex: 1 }}><Text style={s.detailText}>{item.quantity}× {item.productName}</Text><Text style={s.ledgerSub}>{formatRupiah(item.unitPrice)} / item</Text></View><Text style={s.detailText}>{formatRupiah(item.subtotal)}</Text></View>)}
           <View style={s.detailTotal}><Text style={s.detailText}>Total dibayar</Text><Text style={s.detailTotalValue}>{formatRupiah(selected?.total ?? 0)}</Text></View>
           {/* [ADDED] Cetak ulang struk tersedia untuk transaksi selesai maupun dibatalkan. */}
